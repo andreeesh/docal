@@ -102,19 +102,95 @@ first complete marker. A move or rename changes the binding and fails
 verification. Reinstalling Docal while retaining the site and store at their
 original paths preserves access. `docal delete` removes the marker with the
 site. Recreating the site, even at the same path, generates a new ID and
-an empty history. The old snapshot bytes remain in the store. The current
-API requires a matching live marker even for verification.
+an empty history. The old snapshot bytes remain in the store. The site-bound
+API requires a matching live marker. The archive API below can inspect
+retained snapshots independently of that marker.
 
-**Recovery debt before user-facing backups.** A separate PR must define how
-to discover and verify a retained snapshot read-only by its original site
-and snapshot IDs when the marker is gone. A matching slug, path or copied
-marker is insufficient evidence that the current database is the intended
-target. The proposed recovery flow presents the archived source IDs,
+**Recovery debt before user-facing backups.** Recovery needs a separate
+implementation that establishes the intended database target. A matching
+slug, path or copied marker is insufficient evidence of database ownership.
+The proposed recovery flow presents the archived source IDs,
 requires explicit selection and confirmation, and imports into a newly
 provisioned isolated site with its own identity and empty volume. It must
 reject occupied destinations and preserve the original archive. Rebinding
 or overwriting an existing site's database requires a separate continuity
 and authorization design.
+
+### Read-only archive API
+
+Python callers can use the same `SnapshotStore` selected by an explicit
+absolute path or the existing environment/default resolution.
+
+```python
+store = SnapshotStore("/absolute/private/snapshot-store")
+verified = store.verify_archive(source_site_id, snapshot_id)
+inventory = store.inventory(
+    site_roots=("/absolute/sites",),
+    verify_payloads=True,
+    max_entries=10000,
+)
+```
+
+`verify_archive()` checks the v1 manifest, its digest, the exact file set,
+payload sizes and SHA-256 hashes. Source and snapshot IDs must agree with
+the selected directories. The result contains `ok`, `api_version=1` and
+`archive` with validated IDs, `manifest_sha256`, `format_version`, `kind`,
+`integrity=verified` and `binding_evidence=archive_only`.
+The binding records the archive's declared origin. Live site association
+and ownership of a database require additional evidence.
+
+`inventory()` returns `archives`, an observation time and `scope`.
+Each archive has independent `association` and `integrity` fields.
+Metadata is always validated. With the default `verify_payloads=False`,
+file types, owners, modes and sizes are checked and integrity is
+`unchecked`. Set `verify_payloads=True` to read every payload for SHA-256
+verification. A valid manifest can retain its association even when a
+payload is corrupt.
+
+| Dimension | Values and meaning |
+|---|---|
+| Association | `active` means one path-bound marker matches within a complete explicit scope. `orphan_in_scope` means a complete scan of the declared roots found no matching ID. `conflict` means duplicate IDs or an incompatible binding. `undetermined` covers omitted roots, incomplete site scans and unreadable metadata. |
+| Integrity | `unchecked`, `verified`, `invalid`, or `unsupported_version`. Each failed archive carries a stable error object. Verification establishes stored byte integrity. Logical SQL completeness and authenticity require other guarantees. |
+| Scope | `scope.store.scan_complete` describes source enumeration. `scope.sites.scan_complete` describes the explicit site scan. `scope.scan_complete` requires both. `scope.atomic=false` identifies an observational scan across directories. |
+
+The API inspects direct children with valid Docal slugs in the supplied
+site roots. It checks regular user-owned configuration files and reads
+only identity markers. Missing or malformed metadata makes the site scope
+incomplete. Roots must be absolute, disjoint from the store and free of
+symlink components. Duplicate normalized root paths are removed.
+`scope.sites.roots[].root_index` refers to that normalized input order.
+Errors use entry ordinals instead of emitting directory names or local
+paths. Callers retain their selected store and root paths as local context.
+No historical path or site name is recovered from the archive.
+
+Hidden staging, lock and temporary entries are omitted. A non-hidden
+snapshot ID with missing metadata is reported as invalid. Unsafe source
+directories, unknown non-hidden names, missing stores and enumeration
+errors produce explicit store diagnostics while preserving results from
+other accessible sources. A missing store remains absent.
+`max_entries` bounds the total directory entries visited across site and
+store scans, including hidden entries. Exceeding it reports
+`SCAN_LIMIT_EXCEEDED`; a directory observed changing while enumerated
+reports `SCAN_CHANGED`. Both prevent a complete-scan claim. A scan is an
+observation over time and must be repeated before any future mutation.
+
+All archive and marker reads use descriptor-relative operations.
+Linux `O_NOATIME` protects access times on owned files and enumerated
+directories. Unsupported permissions or filesystem behavior cause failure.
+These APIs create no locks, directories or markers and invoke no
+subprocesses. Results omit SQL, configuration contents, arbitrary manifest
+metadata and raw filesystem errors. The existing manifest v1 schema and
+site-bound verification API remain compatible. Archive verification uses
+`UNSUPPORTED_VERSION` for other integer format versions; the legacy
+site-bound verifier retains `MANIFEST_INVALID` for that case.
+
+The API is internal Python functionality. Its tests run through
+[the snapshot test runner](../tests/test_snapshot_store.sh), including
+[archive inventory regressions](../tests/test_snapshot_inventory.py).
+The trust boundary continues to require a local Linux filesystem under
+the user's control. A same-user process rewriting archives, bind-mount
+aliases, and resource changes after observation require the later
+coordination and recovery design.
 
 A future MySQL producer must resolve the actual Compose project, source
 container and mounts, coordinate with delete/import/Safe Start, establish
