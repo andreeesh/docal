@@ -125,7 +125,7 @@ def _path_binding(site_id: str, canonical_path: Path) -> str:
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME
 
 
 def _sync_directory(fd: int, *, published: bool = False) -> None:
@@ -147,7 +147,8 @@ def _directory_at(parent: int, name: str, *, private: bool = False,
                 os.mkdir(name, 0o700, dir_fd=parent)
             except FileExistsError:
                 pass
-        fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+        flags = _DIR_FLAGS | (os.O_NOATIME if private else 0)
+        fd = os.open(name, flags, dir_fd=parent)
     except FileNotFoundError as exc:
         raise SnapshotError(missing, "Directory is unavailable") from exc
     except OSError as exc:
@@ -296,6 +297,14 @@ def _site_identity(canonical: Path, *, create: bool, sync: bool) -> SiteIdentity
         if sync:
             # A previous creator could have died between rename and directory fsync.
             _sync_directory(fd, published=True)
+    record = _parse_identity(data)
+    expected_binding = _path_binding(record["site_id"], canonical)
+    if not secrets.compare_digest(record["path_binding"], expected_binding):
+        raise SnapshotError("SITE_IDENTITY_MISMATCH", "Site identity is bound to a different path")
+    return SiteIdentity(record["site_id"], expected_binding, canonical)
+
+
+def _parse_identity(data: bytes) -> dict[str, object]:
     try:
         record = json.loads(data, object_pairs_hook=_reject_duplicate_json_keys)
     except (UnicodeError, ValueError, RecursionError) as exc:
@@ -309,10 +318,7 @@ def _site_identity(canonical: Path, *, create: bool, sync: bool) -> SiteIdentity
             or not isinstance(record.get("path_binding"), str)
             or not SHA256_RE.fullmatch(record["path_binding"])):
         raise SnapshotError("IDENTITY_INVALID", "Site identity file has an unsupported format")
-    expected_binding = _path_binding(record["site_id"], canonical)
-    if not secrets.compare_digest(record["path_binding"], expected_binding):
-        raise SnapshotError("SITE_IDENTITY_MISMATCH", "Site identity is bound to a different path")
-    return SiteIdentity(record["site_id"], expected_binding, canonical)
+    return record
 
 
 def _validate_snapshot_id(snapshot_id: str) -> None:
@@ -344,6 +350,109 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, ob
     return result
 
 
+def _validate_source_id(source_site_id: str) -> None:
+    if not isinstance(source_site_id, str) or not SITE_ID_RE.fullmatch(source_site_id):
+        raise SnapshotError("INVALID_ARGUMENT", "Source site ID has an invalid format")
+
+
+@dataclass
+class _InventoryScan:
+    remaining: int
+
+    def names(self, fd: int) -> list[str]:
+        """Bound enumeration, preserve atime and detect directory membership changes."""
+        before = os.fstat(fd)
+        scan_fd = os.open(".", _DIR_FLAGS | os.O_NOATIME, dir_fd=fd)
+        try:
+            with os.scandir(scan_fd) as entries:
+                names = []
+                for entry in entries:
+                    if self.remaining == 0:
+                        raise SnapshotError("SCAN_LIMIT_EXCEEDED", "Inventory entry limit exceeded")
+                    self.remaining -= 1
+                    names.append(entry.name)
+            after = os.fstat(fd)
+            if (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns):
+                raise SnapshotError("SCAN_CHANGED", "Directory changed during inventory")
+            return sorted(names)
+        finally:
+            os.close(scan_fd)
+
+
+def _inventory_error(exc: Exception) -> dict[str, str]:
+    if isinstance(exc, SnapshotError):
+        return exc.to_dict()["error"]
+    return {"code": "IO_ERROR", "message": "Cannot complete inventory filesystem read"}
+
+
+def _scan_known_sites(roots: list[Path], scan: _InventoryScan) -> tuple[dict, dict]:
+    candidates = {}
+    scope = {"roots": [], "scan_complete": bool(roots)}
+    for index, root in enumerate(roots):
+        report = {"root_index": index, "scan_complete": True, "errors": []}
+        try:
+            with _directory(root, site=True) as root_fd:
+                for ordinal, name in enumerate(scan.names(root_fd)):
+                    # Site slugs are public CLI identifiers; don't echo unknown directory names.
+                    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+                        continue
+                    try:
+                        with _directory_at(root_fd, name, unsafe="UNSAFE_SITE_PATH") as site_fd:
+                            if os.fstat(site_fd).st_uid != os.geteuid():
+                                raise SnapshotError("UNSAFE_SITE_PATH", "Site directory is not user-owned")
+                            # Inspect configuration types without reading credentials or executing Compose.
+                            for required in (".env", "docker-compose.yml"):
+                                info = os.stat(required, dir_fd=site_fd, follow_symlinks=False)
+                                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                                        or info.st_mode & 0o022):
+                                    raise SnapshotError("UNSAFE_SITE_PATH", "Managed site configuration is unsafe")
+                            data = _read_regular_file(site_fd, IDENTITY_FILENAME, max_bytes=4096)
+                            record = _parse_identity(data)
+                            expected = _path_binding(record["site_id"], root / name)
+                            candidates.setdefault(record["site_id"], []).append({
+                                "path_binding": record["path_binding"],
+                                "matches_path": secrets.compare_digest(record["path_binding"], expected),
+                            })
+                    except (SnapshotError, OSError) as exc:
+                        report["scan_complete"] = False
+                        error = _inventory_error(exc)
+                        if isinstance(exc, FileNotFoundError):
+                            error = {"code": "IDENTITY_UNAVAILABLE",
+                                     "message": "Site metadata is missing; association is uncertain"}
+                        report["errors"].append({"entry_index": ordinal, **error})
+        except (SnapshotError, OSError) as exc:
+            report["scan_complete"] = False
+            report["errors"].append(_inventory_error(exc))
+        scope["roots"].append(report)
+        scope["scan_complete"] = scope["scan_complete"] and report["scan_complete"]
+    return candidates, scope
+
+
+def _archive_association(manifest: dict, candidates: dict, scope_complete: bool) -> str:
+    matches = candidates.get(manifest["site"]["site_id"], [])
+    if len(matches) > 1 or any(
+        not match["matches_path"] or match["path_binding"] != manifest["site"]["path_binding"]
+        for match in matches
+    ):
+        return "conflict"
+    if not scope_complete:
+        return "undetermined"
+    return "active" if matches else "orphan_in_scope"
+
+
+def _archive_summary(manifest: dict, *, verified: bool) -> dict[str, object]:
+    """Return only validated identifiers and enums, never payloads or free-text metadata."""
+    return {
+        "source_site_id": manifest["site"]["site_id"],
+        "snapshot_id": manifest["snapshot_id"],
+        "manifest_sha256": hashlib.sha256(_canonical_json(manifest)).hexdigest(),
+        "format_version": manifest["format_version"],
+        "kind": manifest["kind"],
+        "integrity": "verified" if verified else "unchecked",
+        "binding_evidence": "archive_only",
+    }
+
+
 class SnapshotStore:
     """Filesystem-only snapshot repository; no Docker or database dependency."""
 
@@ -361,14 +470,15 @@ class SnapshotStore:
             raise SnapshotError("UNSAFE_STORE_PATH", "Snapshot storage root must not be a symlink")
         self.root = Path("/") / raw_root.relative_to(raw_root.anchor)
 
-    def _check_store_location(self, sites_dir: Path) -> None:
+    def _check_store_location(self, sites_dir: Path | None) -> None:
         # Docal sites are direct children of resolve_sites_dir(). Its resolved
         # value also travels in SITES_DIR when invoked from the shell CLI.
         protected = [
-            sites_dir,
             Path(os.environ.get("DOCAL_HOME") or Path.home() / ".docal"),
             Path(__file__).resolve().parents[1],
         ]
+        if sites_dir is not None:
+            protected.append(sites_dir)
         for key in ("SITES_DIR", "DOCAL_SITES_DIR", "PROXY_DIR"):
             if os.environ.get(key):
                 protected.append(Path(os.environ[key]))
@@ -449,6 +559,111 @@ class SnapshotStore:
             raise SnapshotError("STORE_UNAVAILABLE", "Cannot list the snapshot store") from exc
         return sorted(result, reverse=True)
 
+    def verify_archive(self, source_site_id: str, snapshot_id: str) -> dict[str, object]:
+        """Verify an archive by IDs, independently of a live site; never create a lock."""
+        _validate_source_id(source_site_id)
+        _validate_snapshot_id(snapshot_id)
+        self._check_store_location(None)
+        try:
+            with _directory(self.root, private=True) as root_fd:
+                with _directory_at(root_fd, source_site_id, private=True) as source_fd:
+                    with _directory_at(source_fd, snapshot_id, private=True, unsafe="UNSAFE_PATH") as fd:
+                        manifest = self._read_archive(fd, source_site_id, snapshot_id, verify_payloads=True)
+        except OSError as exc:
+            raise SnapshotError("IO_ERROR", "Cannot verify snapshot archive") from exc
+        return {"ok": True, "api_version": 1, "archive": _archive_summary(manifest, verified=True)}
+
+    def inventory(self, *, site_roots: tuple[str | os.PathLike[str], ...] = (),
+                  verify_payloads: bool = False, max_entries: int = 10000) -> dict[str, object]:
+        """Observe a bounded store and explicit site roots, with independent scope and integrity."""
+        if type(max_entries) is not int or max_entries < 1 or type(verify_payloads) is not bool:
+            raise SnapshotError("INVALID_ARGUMENT", "Inventory limits or verification mode are invalid")
+        roots = []
+        for value in site_roots:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                raise SnapshotError("INVALID_ARGUMENT", "Inventory site roots must be absolute")
+            path = _canonical_site_path(path)
+            if path not in roots:
+                roots.append(path)
+            if len(roots) > max_entries:
+                raise SnapshotError("SCAN_LIMIT_EXCEEDED", "Too many inventory site roots")
+        self._check_store_location(None)
+        for root in roots:
+            self._check_store_location(root)
+        scan = _InventoryScan(max_entries)
+        candidates, site_scope = _scan_known_sites(roots, scan)
+        result = {
+            "ok": True, "api_version": 1,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "scope": {"store": {"scan_complete": True, "errors": []}, "sites": site_scope,
+                      "scan_complete": False, "atomic": False},
+            "archives": [],
+        }
+        store_scope = result["scope"]["store"]
+        try:
+            with _directory(self.root, private=True) as root_fd:
+                for source_id in scan.names(root_fd):
+                    if source_id.startswith("."):
+                        continue
+                    if not SITE_ID_RE.fullmatch(source_id):
+                        store_scope["scan_complete"] = False
+                        store_scope["errors"].append({"code": "INVALID_SOURCE_ID",
+                                                      "message": "Store contains an invalid source ID"})
+                        continue
+                    try:
+                        result["archives"].extend(self._inventory_source(
+                            root_fd, source_id, scan, store_scope, candidates, site_scope, verify_payloads,
+                        ))
+                    except (SnapshotError, OSError) as exc:
+                        store_scope["scan_complete"] = False
+                        store_scope["errors"].append({"source_site_id": source_id, **_inventory_error(exc)})
+        except (SnapshotError, OSError) as exc:
+            store_scope["scan_complete"] = False
+            store_scope["errors"].append(_inventory_error(exc))
+        result["scope"]["scan_complete"] = store_scope["scan_complete"] and site_scope["scan_complete"]
+        return result
+
+    def _inventory_source(self, root_fd: int, source_id: str, scan: _InventoryScan,
+                          store_scope: dict, candidates: dict, site_scope: dict,
+                          verify_payloads: bool) -> list[dict]:
+        entries = []
+        with _directory_at(root_fd, source_id, private=True) as source_fd:
+            for snapshot_id in scan.names(source_fd):
+                if snapshot_id.startswith("."):
+                    continue
+                if not SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+                    store_scope["scan_complete"] = False
+                    store_scope["errors"].append({
+                        "source_site_id": source_id, "code": "INVALID_SNAPSHOT_ID",
+                        "message": "Source directory contains an invalid snapshot ID",
+                    })
+                    continue
+                entries.append(self._inventory_entry(
+                    source_fd, source_id, snapshot_id, candidates,
+                    site_scope["scan_complete"], verify_payloads,
+                ))
+        return entries
+
+    def _inventory_entry(self, source_fd: int, source_id: str, snapshot_id: str,
+                         candidates: dict, site_scope_complete: bool,
+                         verify_payloads: bool) -> dict[str, object]:
+        entry = {"source_site_id": source_id, "snapshot_id": snapshot_id,
+                 "association": "undetermined", "integrity": "invalid"}
+        try:
+            with _directory_at(source_fd, snapshot_id, private=True, unsafe="UNSAFE_PATH") as fd:
+                manifest = self._read_manifest(fd, source_id, snapshot_id)
+                entry.update(_archive_summary(manifest, verified=False))
+                entry["association"] = _archive_association(manifest, candidates, site_scope_complete)
+                self._check_payloads(fd, manifest, verify_payloads=verify_payloads)
+                entry["integrity"] = "verified" if verify_payloads else "unchecked"
+        except (SnapshotError, OSError) as exc:
+            entry["integrity"] = "invalid"
+            entry["error"] = _inventory_error(exc)
+            if entry["error"]["code"] == "UNSUPPORTED_VERSION":
+                entry["integrity"] = "unsupported_version"
+        return entry
+
     def writer(
         self,
         identity: SiteIdentity,
@@ -466,6 +681,24 @@ class SnapshotStore:
                 return self._verify_directory(fd, identity, snapshot_id)
 
     def _verify_directory(self, fd: int, identity: SiteIdentity, snapshot_id: str) -> dict[str, object]:
+        try:
+            manifest = self._read_manifest(fd, identity.site_id, snapshot_id)
+        except SnapshotError as exc:
+            if exc.code == "UNSUPPORTED_VERSION":
+                raise SnapshotError("MANIFEST_INVALID", "Snapshot manifest has an unsupported schema") from exc
+            raise
+        if manifest["site"]["path_binding"] != identity.path_binding:
+            raise SnapshotError("SITE_IDENTITY_MISMATCH", "Snapshot belongs to a different site")
+        self._check_payloads(fd, manifest, verify_payloads=True)
+        return manifest
+
+    def _read_archive(self, fd: int, source_site_id: str, snapshot_id: str, *,
+                      verify_payloads: bool) -> dict[str, object]:
+        manifest = self._read_manifest(fd, source_site_id, snapshot_id)
+        self._check_payloads(fd, manifest, verify_payloads=verify_payloads)
+        return manifest
+
+    def _read_manifest(self, fd: int, source_site_id: str, snapshot_id: str) -> dict[str, object]:
         try:
             manifest_bytes = _read_regular_file(fd, MANIFEST_FILENAME, max_bytes=MAX_MANIFEST_BYTES)
             checksum_bytes = _read_regular_file(fd, MANIFEST_CHECKSUM_FILENAME, max_bytes=256)
@@ -487,11 +720,19 @@ class SnapshotStore:
             raise SnapshotError("MANIFEST_INVALID", "Snapshot manifest is malformed") from exc
         if canonical != manifest_bytes:
             raise SnapshotError("MANIFEST_INVALID", "Snapshot manifest is not in canonical form")
-        self._validate_manifest(manifest, identity, snapshot_id)
+        self._validate_manifest(manifest, source_site_id, snapshot_id)
+        return manifest
 
+    @staticmethod
+    def _check_payloads(fd: int, manifest: dict, *, verify_payloads: bool) -> None:
         expected_names = {MANIFEST_FILENAME, MANIFEST_CHECKSUM_FILENAME, *manifest["payloads"]}
         try:
-            actual_names = set(os.listdir(fd))
+            with os.scandir(fd) as entries:
+                actual_names = set()
+                for entry in entries:
+                    actual_names.add(entry.name)
+                    if len(actual_names) > len(expected_names):
+                        break
         except OSError as exc:
             raise SnapshotError("UNSAFE_PATH", "Cannot safely inspect snapshot contents") from exc
         if actual_names != expected_names:
@@ -504,20 +745,31 @@ class SnapshotStore:
                 with os.fdopen(payload_fd, "rb") as stream:
                     if _check_file(payload_fd).st_size != spec["size_bytes"]:
                         raise SnapshotError("CHECKSUM_MISMATCH", "Snapshot payload size does not match")
-                    while chunk := stream.read(CHUNK_SIZE):
+                    if not verify_payloads:
+                        continue
+                    remaining = spec["size_bytes"]
+                    while remaining:
+                        chunk = stream.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            raise SnapshotError("CHECKSUM_MISMATCH", "Snapshot payload is truncated")
                         digest.update(chunk)
+                        remaining -= len(chunk)
+                    if stream.read(1):
+                        raise SnapshotError("CHECKSUM_MISMATCH", "Snapshot payload grew during verification")
             except OSError as exc:
                 raise SnapshotError("UNSAFE_PATH", "Cannot safely read snapshot payload") from exc
             if not secrets.compare_digest(digest.hexdigest(), spec["sha256"]):
                 raise SnapshotError("CHECKSUM_MISMATCH", "Snapshot payload checksum does not match")
-        return manifest
 
     @staticmethod
     def _validate_manifest(
         manifest: object,
-        identity: SiteIdentity,
+        source_site_id: str,
         snapshot_id: str,
     ) -> None:
+        if isinstance(manifest, dict) and type(manifest.get("format_version")) is int:
+            if manifest["format_version"] != FORMAT_VERSION:
+                raise SnapshotError("UNSUPPORTED_VERSION", "Snapshot format version is unsupported")
         expected_keys = {
             "format_version", "snapshot_id", "created_at", "kind", "site",
             "consistency", "docal_version", "database", "payloads",
@@ -544,8 +796,9 @@ class SnapshotStore:
             raise SnapshotError("MANIFEST_INVALID", "Docal version metadata is invalid")
         site = manifest["site"]
         if (not isinstance(site, dict) or set(site) != {"site_id", "path_binding"}
-                or site["site_id"] != identity.site_id
-                or site["path_binding"] != identity.path_binding):
+                or site["site_id"] != source_site_id
+                or not isinstance(site["path_binding"], str)
+                or not SHA256_RE.fullmatch(site["path_binding"])):
             raise SnapshotError("SITE_IDENTITY_MISMATCH", "Snapshot belongs to a different site")
         database = manifest["database"]
         if (not isinstance(database, dict) or set(database) != {"engine", "version"}
