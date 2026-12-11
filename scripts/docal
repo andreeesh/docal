@@ -316,13 +316,9 @@ cmd_delete() {
   [[ "${confirm}" != "${site}" ]] && { info "Cancelled."; exit 0; }
 
   echo ""
-  if [[ -e "${site_dir}/.docal-safe-runtime" || -L "${site_dir}/.docal-safe-runtime" ]]; then
-    python3 "${SCRIPTS_DIR}/safe-start.py" stop --site-dir "${site_dir}"
-  fi
-  info "Removing containers and volumes..."
-  cd "${site_dir}"
-  if ! docker compose down -v; then
-    err "Docker resource removal failed. Site files, identity marker and TLS certificates were preserved. Some Docker resources may already have been removed; inspect them before retrying delete."
+  info "Verifying and removing site containers and volumes..."
+  if ! python3 "${SCRIPTS_DIR}/delete_resources.py" --site-dir "${site_dir}" --docal-home "${DOCAL_HOME}"; then
+    err "Docker resource removal could not be verified. Site files, identity marker and TLS certificates were preserved. Some Docker resources may already have been removed; inspect the reported resources before retrying delete."
   fi
 
   info "Removing TLS certificates..."

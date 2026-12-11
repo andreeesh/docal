@@ -1,5 +1,6 @@
 """Independent processes, temporary synthetic sites and fail-closed Docker mocks."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import select
@@ -11,6 +12,8 @@ import time
 import unittest
 from unittest.mock import patch
 import zipfile
+
+from delete_fixture import fixture
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -75,6 +78,13 @@ sys.exit(91)  # No fallback to a real Docker client, ever.
         (site / "docker-compose.yml").write_text("services: {}\n")
         load_or_create_site_identity(site)
         return site
+
+    def deletion_mock(self, site):
+        state = self.root / "delete-state.json"
+        state.write_text(json.dumps(fixture(site)))
+        self.env["MOCK_DELETE_STATE"] = str(state)
+        self.script("docker", '#!/bin/sh\nexec python3 "' +
+                    str(Path(__file__).with_name("delete_fixture.py")) + '" "$@"\n')
 
     def run_command(self, argv, **kwargs):
         return subprocess.run(argv, env=kwargs.pop("env", self.env), text=True,
@@ -335,6 +345,7 @@ except c.OperationError as error:
 
     def test_delete_failure_preserves_site_identity_and_certificates(self):
         site = self.site()
+        self.deletion_mock(site)
         identity = load_or_create_site_identity(site, create=False)
         certs = self.home / ".docal/proxy/certs"
         certs.mkdir(parents=True)
@@ -347,7 +358,8 @@ except c.OperationError as error:
         self.assertEqual(before, {p.name: p.read_bytes() for p in site.iterdir()})
         self.assertEqual(identity, load_or_create_site_identity(site, create=False))
         self.assertEqual(cert.read_text(), "synthetic certificate")
-        self.assertEqual(self.log.read_text().splitlines(), ["info", "compose down -v"])
+        self.assertTrue(any(line.endswith("down -v") for line in self.log.read_text().splitlines()))
+        self.assertIn("volume ls", self.log.read_text())
         self.assertEqual(self.run_command(self.wrapper()).returncode, 0)
 
     def test_delete_keeps_explicit_confirmation(self):
@@ -359,6 +371,7 @@ except c.OperationError as error:
 
     def test_delete_blocks_create_until_removal_finishes(self):
         site = self.site()
+        self.deletion_mock(site)
         process = self.process(["bash", str(SCRIPTS / "docal"), "delete", "example"],
                                env=dict(self.env, MOCK_BLOCK="compose down -v"))
         process.stdin.write("example\n")

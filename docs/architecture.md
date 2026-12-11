@@ -68,6 +68,12 @@ codes, command coverage, read-only behavior and explicit cross-root/external
 Docker limitations. SnapshotStore's locks remain a separate inner layer;
 future snapshot mutators must acquire the operation lock first.
 
+`scripts/delete_resources.py` verifies Compose ownership and actual container/
+volume removal before site-file deletion. A private deletion receipt preserves
+volume provenance across partial failures; it does not authorize snapshot
+recovery. See [site-deletion.md](site-deletion.md) for the exact postconditions,
+Safe Start prerequisite and conservative retry behavior.
+
 ## Snapshot storage foundation
 
 `scripts/snapshot_store.py` provides filesystem-only primitives for the

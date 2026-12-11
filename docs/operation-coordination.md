@@ -94,8 +94,9 @@ SIGHUP or SIGKILL. A surviving child keeps the lock until it also exits. This
 prevents releasing exclusion while a foreground child still runs. It also means
 an arbitrary `exec`/WP-CLI child can keep the scope busy if it detaches and retains
 the descriptor. Remote Docker workloads may survive their client process and
-are **not** kept safe just by the kernel lock. No operation journal or automatic
-resume/rollback is provided here.
+are **not** kept safe just by the kernel lock. No global operation journal or
+automatic resume/rollback is provided here. Delete has a narrowly scoped,
+durable resource receipt for explicit retries after partial removal.
 
 ## Coverage
 
@@ -156,11 +157,14 @@ interrupted initial metadata write can leave a permanent invalid lock file.
 Do not automatically remove or repair it. Administrative repair requires first
 quiescing all participants and verifying the directory, owner and scope.
 
-`delete` retains its typed site-name confirmation. If `docker compose down -v`
-fails, it returns nonzero before certificate or site-file removal and preserves
-the identity marker. It reports that Docker may already have removed some
-resources; retry requires inspection. Safe Start cleanup runs first and can
-itself fail closed. Neither path performs global Docker cleanup.
+`delete` retains its typed site-name confirmation. It verifies exact resource
+ownership before `docker compose down -v` and disappearance afterwards, even
+when Compose exits 0. Failure or uncertainty preserves site files, identity and
+certificates. A private receipt binds verified volumes to the site/engine for
+explicit retries after partial removal. Safe Start runtime must be stopped
+explicitly before delete; delete does not remove its files early. See
+[verified site deletion](site-deletion.md) for supported configurations,
+postconditions, error codes, receipt lifecycle and limits.
 
 ## Validation and remaining prerequisites
 

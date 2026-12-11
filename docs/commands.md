@@ -92,6 +92,14 @@ build-time options.
 Removes containers, volumes (database), files, and TLS certificates. Requires typing the site
 name to confirm. **Irreversible.**
 
+Delete verifies Docker ownership and confirms that managed containers and both
+MySQL volumes have disappeared, even when Compose exits successfully. If any
+check fails, site files, snapshot identity and certificates are preserved; some
+Docker resources may already have been removed. Inspect the diagnostic, resolve
+the pending resource and retry with the same configuration and Docker Engine.
+If a Safe Start preview exists, run `docal stop <site>` successfully first.
+See [verified deletion](site-deletion.md) for supported layouts and retry limits.
+
 ## WordPress
 
 ### `docal wp <site> <command>`
