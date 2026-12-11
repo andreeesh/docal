@@ -50,6 +50,8 @@ config_all() {
 # (adopted once, for pre-existing clone+symlink installs) > default ~/Sites.
 # The chosen default (legacy or ~/Sites) is persisted to config so this only
 # resolves once — later calls just read the config value.
+# --read-only infers the same value without initializing configuration. CLI
+# mutations call the persistent form only after acquiring operation exclusion.
 resolve_sites_dir() {
   if [[ -n "${DOCAL_SITES_DIR:-}" ]]; then
     echo "${DOCAL_SITES_DIR}"
@@ -71,6 +73,6 @@ resolve_sites_dir() {
     echo "[docal] Change it any time with: docal config set sites_dir <path>" >&2
   fi
 
-  config_set sites_dir "${chosen}"
+  [[ "${1:-}" == "--read-only" ]] || config_set sites_dir "${chosen}"
   echo "${chosen}"
 }

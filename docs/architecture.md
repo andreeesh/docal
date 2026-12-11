@@ -50,11 +50,23 @@ any particular relative location — that's the whole point of the split. See
 
 Before this split existed, docal was just a git clone with sites living in `<clone>/sites/`. That
 still works: run `scripts/docal` straight out of an old clone and `docal install` symlinks it, the
-same as always. The first time any command resolves `sites_dir` and finds no config yet, it checks
+same as always. When a command resolves `sites_dir` and finds no config yet, it checks
 whether the clone it's running from has a non-empty `sites/` folder — if so, that folder is adopted
-as `sites_dir` and saved to `~/.docal/config`, instead of silently starting a second, empty
+as `sites_dir` and saved to `~/.docal/config` on the first coordinated mutation, instead of silently starting a second, empty
 `~/Sites`. Nothing is moved or renamed. See `resolve_sites_dir()` in
 `scripts/lib-config.sh`.
+
+## Operation coordination
+
+Mutating CLI commands and the direct setup, import, SSH pull and Safe Start
+entry points use a shared kernel lock before destination validation and Docker
+preflight. The scope is the canonical sites root, including before a site UUID
+exists. Bash/Python children inherit a verified descriptor instead of acquiring
+another non-reentrant lock. Locks live outside sites and Docal's removable state.
+See [operation-coordination.md](operation-coordination.md) for the API, error
+codes, command coverage, read-only behavior and explicit cross-root/external
+Docker limitations. SnapshotStore's locks remain a separate inner layer;
+future snapshot mutators must acquire the operation lock first.
 
 ## Snapshot storage foundation
 

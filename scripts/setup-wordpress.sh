@@ -32,6 +32,11 @@ TEMPLATES_DIR="${BASE_DIR}/templates"
 SITES_DIR="${SITES_DIR:-${BASE_DIR}/sites}"
 PROXY_DIR="${PROXY_DIR:-${BASE_DIR}/proxy}"
 
+# Covers direct invocation as well as create -> setup and pull -> import -> setup.
+# shellcheck source=lib-operation.sh
+source "${SCRIPTS_DIR}/lib-operation.sh"
+docal_operation_enter "${SITES_DIR}" bash "${BASH_SOURCE[0]}" "$@"
+
 mkdir -p "${SITES_DIR}"
 
 ask() {
