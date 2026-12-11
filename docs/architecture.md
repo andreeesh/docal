@@ -14,6 +14,7 @@
 │   │   ├── import-wordpress-zip-sql.py # new-site importer
 │   │   ├── pull-wordpress-ssh.py   # read-only-designed SSH acquisition
 │   │   ├── safe-start.py          # disposable file + MySQL preview
+│   │   ├── snapshot_store.py      # private snapshot storage primitives
 │   │   ├── start-proxy.sh
 │   │   ├── ensure-wp-rewrites.sh
 │   │   ├── fix-wp-permissions.sh
@@ -34,6 +35,7 @@
     ├── Dockerfile
     ├── uploads.ini
     ├── .env                        # per-site credentials and settings
+    ├── .docal-snapshot-identity.json # random identity + path binding (created on use)
     ├── .docal-imported             # marker for imported sites (when applicable)
     ├── .docal-safe-runtime/        # temporary preview; deleted by safe stop
     └── wordpress/                  # WordPress source
@@ -53,6 +55,73 @@ whether the clone it's running from has a non-empty `sites/` folder — if so, t
 as `sites_dir` and saved to `~/.docal/config`, instead of silently starting a second, empty
 `~/Sites`. Nothing is moved or renamed. See `resolve_sites_dir()` in
 `scripts/lib-config.sh`.
+
+## Snapshot storage foundation
+
+`scripts/snapshot_store.py` provides filesystem-only primitives for the
+planned snapshot feature: configurable private storage, path-bound per-site
+identity, per-site process locks, sortable IDs, versioned JSON manifests,
+SHA-256 verification and staged atomic publication. It does not depend on
+Docker Compose and is not connected to the CLI yet. No `docal snapshot`
+commands are available; it does not create database or WordPress backups.
+
+The default store is `${XDG_DATA_HOME:-~/.local/share}/docal/snapshots`.
+`DOCAL_SNAPSHOTS_DIR` accepts an absolute path. The store must be disjoint
+from the managed sites directory (including siblings of the selected site),
+Docal's code, home and proxy directories. The caller supplies a managed site
+directly under its resolved sites directory. The storage module does not
+parse the shell config, discover Compose projects or establish which site
+owns a database volume.
+
+**Filesystem contract.** Use a local Linux filesystem such as ext4 inside
+WSL2. Paths are opened one directory at a time, without following symlinks.
+Storage directories and files must be private and owned by the invoking
+user. Ancestors must be trusted; a sticky temporary directory is supported.
+The protocol requires Unix ownership and modes, process-level `flock`,
+directory `fsync`, and libc/filesystem support for Linux
+`renameat2(RENAME_NOREPLACE)`. Windows-mounted drives and network shares are
+outside the tested contract. The operator controls the mount namespace and
+the local user account. Bind-mount aliases of protected paths and processes
+modifying the private store under that same account are outside this boundary.
+
+**Commit and failure semantics.** One writer holds the site's lock from
+stage creation through publication. A reader can list an ID as soon as the
+directory rename succeeds. Before rename, the writer syncs the payloads,
+manifest, checksum and staging directory, then reopens and verifies the
+staged bytes. Atomic no-replace rename preserves an existing ID. Success
+also requires syncing the containing directory and the entries leading to
+the store. An interrupted write can leave a hidden stage. A sync failure
+after rename reports `DURABILITY_UNCERTAIN`; the caller keeps the ID and
+checks that exact snapshot before retrying. Listing is an index operation.
+Verification checks the strict v1 schema and SHA-256 digests. Someone who
+controls the store can rewrite those digests.
+
+**Identity after a site change.** The site's private marker holds a random
+ID and a hash of the ID and canonical path. Concurrent creators adopt the
+first complete marker. A move or rename changes the binding and fails
+verification. Reinstalling Docal while retaining the site and store at their
+original paths preserves access. `docal delete` removes the marker with the
+site. Recreating the site, even at the same path, generates a new ID and
+an empty history. The old snapshot bytes remain in the store. The current
+API requires a matching live marker even for verification.
+
+**Recovery debt before user-facing backups.** A separate PR must define how
+to discover and verify a retained snapshot read-only by its original site
+and snapshot IDs when the marker is gone. A matching slug, path or copied
+marker is insufficient evidence that the current database is the intended
+target. The proposed recovery flow presents the archived source IDs,
+requires explicit selection and confirmation, and imports into a newly
+provisioned isolated site with its own identity and empty volume. It must
+reject occupied destinations and preserve the original archive. Rebinding
+or overwriting an existing site's database requires a separate continuity
+and authorization design.
+
+A future MySQL producer must resolve the actual Compose project, source
+container and mounts, coordinate with delete/import/Safe Start, establish
+and record dump consistency, and check producer exit status and stream
+completion before publication. Compressed bytes and their digest alone
+cannot establish that a logical dump is complete. Capacity limits and safe
+cleanup of abandoned stages also belong to the producer/retention design.
 
 ## How `docal create` works
 
