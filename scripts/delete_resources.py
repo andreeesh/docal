@@ -58,7 +58,9 @@ def receipt_directory(home, site):
     # Custom homes need not exist yet. Create components through directory
     # descriptors; the receipt is deliberately outside the preserved site.
     home = Path(canonical_scope(home))
-    require(home != site and site not in home.parents, "Receipt state overlaps the site")
+    state = home / "delete-receipts"
+    require(state != site and site not in state.parents and state not in site.parents,
+            "Receipt state overlaps the site")
     parent = os.open("/", DIRECTORY_FLAGS)
     try:
         for part in home.parts[1:]:

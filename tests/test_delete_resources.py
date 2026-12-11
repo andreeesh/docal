@@ -199,6 +199,21 @@ class DeleteTests(unittest.TestCase):
         self.failed("DELETE_UNVERIFIED")
         self.assertNotIn("down_calls", self.state)
 
+    def test_receipt_namespace_cannot_overlap_site(self):
+        home = self.home / ".docal"
+        directory = home / "delete-receipts"
+        directory.mkdir(mode=0o700)
+        marker = directory / "synthetic-site-file"
+        marker.write_text("must remain intact")
+        for site in (directory, directory / "sites/example", home):
+            with self.subTest(site=site):
+                before = list(directory.iterdir())
+                with self.assertRaises(delete_resources.DeleteError):
+                    with delete_resources.receipt_directory(home, site):
+                        self.fail("Overlapping receipt namespace accepted")
+                self.assertEqual(list(directory.iterdir()), before)
+                self.assertEqual(marker.read_text(), "must remain intact")
+
     def test_unsafe_receipt_permissions(self):
         directory = self.home / ".docal/delete-receipts"
         directory.mkdir(mode=0o755)

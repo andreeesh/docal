@@ -59,6 +59,8 @@ runs if publication fails. An interrupted publication may require inspection;
 it never authorizes deletion with incomplete evidence.
 
 Receipts are outside site files so a failed deletion leaves the site unchanged.
+An overlap between the receipt directory and the site, in either direction,
+is rejected before creating receipt state, including with custom Docal paths.
 They are evidence for this one deletion, not a global operation journal,
 snapshot ownership registry, recovery authorization or automatic rollback.
 
