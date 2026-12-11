@@ -486,9 +486,10 @@ class SnapshotStore:
             raise SnapshotError("MANIFEST_CHECKSUM_MISMATCH", "Snapshot manifest checksum does not match")
         try:
             manifest = json.loads(manifest_bytes, object_pairs_hook=_reject_duplicate_json_keys)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            canonical = _canonical_json(manifest)
+        except (UnicodeError, ValueError, RecursionError) as exc:
             raise SnapshotError("MANIFEST_INVALID", "Snapshot manifest is malformed") from exc
-        if _canonical_json(manifest) != manifest_bytes:
+        if canonical != manifest_bytes:
             raise SnapshotError("MANIFEST_INVALID", "Snapshot manifest is not in canonical form")
         self._validate_manifest(manifest, identity, snapshot_id)
 

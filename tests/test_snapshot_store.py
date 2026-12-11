@@ -444,6 +444,16 @@ class SnapshotStoreTests(unittest.TestCase):
             "UNSAFE_PATH", self.store.verify_snapshot, self.identity, manifest["snapshot_id"],
         )
 
+    def test_manifest_rejects_unencodable_json_with_stable_error(self):
+        manifest = make_snapshot(self.store, self.identity)
+        directory = self.store_root / self.identity.site_id / manifest["snapshot_id"]
+        manifest["kind"] = chr(0xD800)
+        raw = json.dumps(manifest).encode()
+        (directory / snapshots.MANIFEST_FILENAME).write_bytes(raw)
+        (directory / snapshots.MANIFEST_CHECKSUM_FILENAME).write_text(hashlib.sha256(raw).hexdigest())
+        self.assert_snapshot_error("MANIFEST_INVALID", self.store.verify_snapshot, self.identity,
+                                   manifest["snapshot_id"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
