@@ -156,6 +156,12 @@ interrupted initial metadata write can leave a permanent invalid lock file.
 Do not automatically remove or repair it. Administrative repair requires first
 quiescing all participants and verifying the directory, owner and scope.
 
+`delete` retains its typed site-name confirmation. If `docker compose down -v`
+fails, it returns nonzero before certificate or site-file removal and preserves
+the identity marker. It reports that Docker may already have removed some
+resources; retry requires inspection. Safe Start cleanup runs first and can
+itself fail closed. Neither path performs global Docker cleanup.
+
 ## Validation and remaining prerequisites
 
 `tests/test_operation_coordinator.py` uses independent processes, temporary sites
@@ -164,7 +170,7 @@ contention before a UUID/destination exists, create/delete in both directions,
 import/setup/delete handoff, Safe Start versus stop/delete, timeouts, signals,
 surviving children, nested Bash/Python execution, wrong ownership/modes,
 symlinks/FIFOs/hardlinks, scope collisions and altered metadata, read-only
-commands. Owner and
+commands, and deletion failure preserving identity/files/certificates. Owner and
 I/O failure cases use injected stat/fsync failures; they do not require privileged
 filesystem changes. Existing Safe Start tests cover its disposable DB isolation;
 the 67 snapshot tests continue to cover SnapshotStore and orphan inventory.

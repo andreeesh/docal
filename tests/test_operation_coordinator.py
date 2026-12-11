@@ -15,6 +15,7 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import operation_coordinator as coordinator
+from snapshot_store import load_or_create_site_identity
 
 
 class CoordinatorTests(unittest.TestCase):
@@ -72,7 +73,7 @@ sys.exit(91)  # No fallback to a real Docker client, ever.
         site.mkdir()
         (site / ".env").write_text(f"SITE_SLUG={slug}\nSITE_DOMAIN=localhost\nDB_NAME=synthetic\nDB_PASSWORD=fixture\n")
         (site / "docker-compose.yml").write_text("services: {}\n")
-        (site / ".docal-site-id").write_text("synthetic identity preserved")
+        load_or_create_site_identity(site)
         return site
 
     def run_command(self, argv, **kwargs):
@@ -331,6 +332,23 @@ except c.OperationError as error:
                 output = waiter.communicate(timeout=8)
                 self.assertEqual(waiter.returncode, 73, output)
                 self.assertFalse(marker.exists())
+
+    def test_delete_failure_preserves_site_identity_and_certificates(self):
+        site = self.site()
+        identity = load_or_create_site_identity(site, create=False)
+        certs = self.home / ".docal/proxy/certs"
+        certs.mkdir(parents=True)
+        cert = certs / "example.localhost.crt"
+        cert.write_text("synthetic certificate")
+        before = {p.name: p.read_bytes() for p in site.iterdir()}
+        result = self.cli("delete", "example", input="example\n", env=dict(self.env, MOCK_DOWN_STATUS="17"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("were preserved", result.stderr)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in site.iterdir()})
+        self.assertEqual(identity, load_or_create_site_identity(site, create=False))
+        self.assertEqual(cert.read_text(), "synthetic certificate")
+        self.assertEqual(self.log.read_text().splitlines(), ["info", "compose down -v"])
+        self.assertEqual(self.run_command(self.wrapper()).returncode, 0)
 
     def test_delete_keeps_explicit_confirmation(self):
         site = self.site()

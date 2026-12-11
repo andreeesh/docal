@@ -321,7 +321,9 @@ cmd_delete() {
   fi
   info "Removing containers and volumes..."
   cd "${site_dir}"
-  docker compose down -v || true
+  if ! docker compose down -v; then
+    err "Docker resource removal failed. Site files, identity marker and TLS certificates were preserved. Some Docker resources may already have been removed; inspect them before retrying delete."
+  fi
 
   info "Removing TLS certificates..."
   local domain
