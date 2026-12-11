@@ -444,6 +444,22 @@ class SnapshotStoreTests(unittest.TestCase):
             "UNSAFE_PATH", self.store.verify_snapshot, self.identity, manifest["snapshot_id"],
         )
 
+    def test_store_rejects_site_collection_and_docal_resources_in_both_directions(self):
+        home = self.root / "install" / "docal"
+        additional_sites = self.root / "additional-sites"
+        proxy = self.root / "proxy"
+        repo = self.root / "clone"
+        paths = [home.parent, home / "proxy", self.site_dir.parent, self.site_dir.with_name("beta") / "dbs",
+                 additional_sites / "alpha", proxy / "certs", repo / "dbs" / "snapshots"]
+        environment = {"DOCAL_HOME": str(home), "SITES_DIR": str(additional_sites), "PROXY_DIR": str(proxy)}
+        with patch.dict(os.environ, environment), patch.object(snapshots, "__file__", str(repo / "scripts/store.py")):
+            for path in paths:
+                with self.subTest(path=path):
+                    store = snapshots.SnapshotStore(path)
+                    self.assert_snapshot_error("UNSAFE_STORE_PATH", self._acquire_immediately, store, self.identity)
+        self.assertFalse(home.parent.exists())
+        self.assertFalse(self.site_dir.with_name("beta").exists())
+
     def test_manifest_rejects_unencodable_json_with_stable_error(self):
         manifest = make_snapshot(self.store, self.identity)
         directory = self.store_root / self.identity.site_id / manifest["snapshot_id"]

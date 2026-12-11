@@ -367,20 +367,28 @@ class SnapshotStore:
                 or not secrets.compare_digest(marker.path_binding, identity.path_binding)):
             raise SnapshotError("SITE_IDENTITY_MISMATCH", "Site identity does not match this site")
 
+    def _check_store_location(self, sites_dir: Path) -> None:
+        # Docal sites are direct children of resolve_sites_dir(). Its resolved
+        # value also travels in SITES_DIR when invoked from the shell CLI.
+        protected = [
+            sites_dir,
+            Path(os.environ.get("DOCAL_HOME") or Path.home() / ".docal"),
+            Path(__file__).resolve().parents[1],
+        ]
+        for key in ("SITES_DIR", "DOCAL_SITES_DIR", "PROXY_DIR"):
+            if os.environ.get(key):
+                protected.append(Path(os.environ[key]))
+        for path in protected:
+            try:
+                boundary = path.expanduser().resolve()
+            except (OSError, RuntimeError) as exc:
+                raise SnapshotError("UNSAFE_STORE_PATH", "Cannot resolve a protected Docal path") from exc
+            if self.root == boundary or boundary in self.root.parents or self.root in boundary.parents:
+                raise SnapshotError("UNSAFE_STORE_PATH", "Snapshot storage overlaps a Docal resource")
+
     def _site_root(self, identity: SiteIdentity, *, create: bool = False) -> Path:
         self._validate_identity(identity)
-        site_path = identity._canonical_path
-        try:
-            common = Path(os.path.commonpath((str(self.root), str(site_path))))
-        except ValueError as exc:
-            raise SnapshotError("UNSAFE_STORE_PATH", "Snapshot storage and site must be separate") from exc
-        if common == self.root or common == site_path:
-            raise SnapshotError("UNSAFE_STORE_PATH", "Snapshot storage and site must be separate")
-        configured_docal_home = os.environ.get("DOCAL_HOME")
-        docal_home = Path(configured_docal_home).expanduser() if configured_docal_home else Path.home() / ".docal"
-        docal_home = docal_home.resolve(strict=False)
-        if self.root == docal_home or docal_home in self.root.parents:
-            raise SnapshotError("UNSAFE_STORE_PATH", "Snapshot storage must be outside ~/.docal")
+        self._check_store_location(identity._canonical_path.parent)
         if create:
             _ensure_directory(self.root)
         else:
