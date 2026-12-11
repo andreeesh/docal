@@ -12,6 +12,8 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
+from operation_coordinator import OperationError, child_options, operation
+
 SCRIPTS = Path(__file__).resolve().parent
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_]+")
 
@@ -20,7 +22,7 @@ def run(*args, cwd=None, env=None, capture=False, check=True):
     # Never embed command arguments in exceptions: WP-CLI user updates carry
     # a freshly generated local admin password as an argument.
     result = subprocess.run(
-        list(args), cwd=cwd, env=env, text=True, check=False,
+        list(args), cwd=cwd, **child_options(env), text=True, check=False,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
@@ -234,6 +236,11 @@ def certificate(name, proxy_dir):
 
 
 def restore(name, archive, sqlfile):
+    with operation(os.environ["SITES_DIR"]):
+        return _restore_locked(name, archive, sqlfile)
+
+
+def _restore_locked(name, archive, sqlfile):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
         raise ValueError("Invalid site name")
     raw_root = Path(os.environ["SITES_DIR"]).absolute()
@@ -359,6 +366,9 @@ def main():
     try:
         restore(args.site, args.zip, args.db)
         return 0
+    except OperationError as error:
+        print("[error] " + error.code + ": " + str(error), file=sys.stderr)
+        return error.exit_code
     except (OSError, ValueError, RuntimeError) as error:
         print("[error] Import failed: " + str(error), file=sys.stderr)
         print("[info] Any new incomplete site remains stopped and import-pending.",

@@ -25,6 +25,8 @@ import socket
 import subprocess
 import sys
 
+from operation_coordinator import OperationError, child_options, operation
+
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]*")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 SAFE_DIR_NAME = ".docal-safe-runtime"
@@ -67,7 +69,7 @@ echo 'External IPv4, IPv6 and DNS checks blocked' . PHP_EOL;
 
 def invoke(args, *, cwd=None, capture=False, check=True):
     result = subprocess.run(
-        args, cwd=cwd, text=True, check=False,
+        args, **child_options(), cwd=cwd, text=True, check=False,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
@@ -568,7 +570,7 @@ def local_table_count(conf, *, source_container=None, safe_container=None):
         db_name, "-e", "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()",
     ]
     result = subprocess.run(
-        command, env=env,
+        command, **child_options(env),
         text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
     )
     if result.returncode != 0 or not result.stdout.strip().isdigit():
@@ -596,14 +598,14 @@ def stream_local_database(conf, source_container, safe_container, source_guard=N
     ]
     with tempfile.TemporaryFile() as source_err, tempfile.TemporaryFile() as sink_err:
         source = subprocess.Popen(
-            source_args, env=env, stdout=subprocess.PIPE,
+            source_args, **child_options(env), stdout=subprocess.PIPE,
             stderr=source_err,
         )
         sink = None
         try:
             assert source.stdout is not None
             sink = subprocess.Popen(
-                sink_args, env=env, stdin=source.stdout,
+                sink_args, **child_options(env), stdin=source.stdout,
                 stdout=subprocess.DEVNULL, stderr=sink_err,
             )
             source.stdout.close()
@@ -650,6 +652,11 @@ def probe_network(image, network, resolv):
 
 
 def safe_start(site_dir, proxy_dir, port):
+    with operation(Path(site_dir).absolute().parent):
+        return _safe_start_locked(site_dir, proxy_dir, port)
+
+
+def _safe_start_locked(site_dir, proxy_dir, port):
     conf = read_site(site_dir)
     slug = conf["SITE_SLUG"]
     if not isinstance(port, int) or not 1 <= port <= MAX_PORT:
@@ -773,6 +780,11 @@ def safe_start(site_dir, proxy_dir, port):
 
 
 def safe_stop(site_dir):
+    with operation(Path(site_dir).absolute().parent):
+        return _safe_stop_locked(site_dir)
+
+
+def _safe_stop_locked(site_dir):
     runtime = site_dir / SAFE_DIR_NAME
     if not runtime.exists() and not runtime.is_symlink():
         return False
@@ -820,6 +832,9 @@ def main():
         else:
             safe_stop(site_dir)
         return 0
+    except OperationError as error:
+        print("[error] " + error.code + ": " + str(error), file=sys.stderr)
+        return error.exit_code
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as e:
         print("[error] Safe preview: " + str(e), file=sys.stderr)
         return 1

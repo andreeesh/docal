@@ -16,6 +16,8 @@ import sys
 import tempfile
 import zipfile
 
+from operation_coordinator import OperationError, child_options, operation
+
 SCRIPTS = Path(__file__).resolve().parent
 SSH_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
@@ -59,7 +61,7 @@ def validate(alias: str, remote_path: str, site: str) -> str:
 
 def checked_run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
-        argv, text=True, check=False,
+        argv, **child_options(), text=True, check=False,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
     )
@@ -130,7 +132,7 @@ def stream_sql(alias: str, path: str, output: Path) -> None:
         with os.fdopen(fd, "wb") as destination:
             with tempfile.TemporaryFile() as errors:
                 process = subprocess.Popen(
-                    ssh_command(alias, command),
+                    ssh_command(alias, command), **child_options(),
                     stdout=subprocess.PIPE, stderr=errors,
                 )
                 try:
@@ -199,7 +201,7 @@ def ensure_local_docker_names_unused(site: str) -> None:
     # Docal site roots may be isolated while Docker Engine is still shared.
     daemon = subprocess.run(
         ["docker", "info", "--format", "{{.ID}}"],
-        text=True, capture_output=True, check=False,
+        **child_options(), text=True, capture_output=True, check=False,
     )
     if daemon.returncode != 0:
         raise RuntimeError("Docker Engine unavailable; no SSH transfer started")
@@ -214,7 +216,7 @@ def ensure_local_docker_names_unused(site: str) -> None:
             check = subprocess.run(
                 ["docker", kind, "inspect", name],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                check=False,
+                **child_options(), check=False,
             )
             if check.returncode == 0:
                 raise ValueError(
@@ -223,6 +225,13 @@ def ensure_local_docker_names_unused(site: str) -> None:
                 )
 
 def pull(site: str, alias: str, path: str, dry_run: bool) -> None:
+    if dry_run:
+        return _pull_locked(site, alias, path, dry_run)
+    with operation(os.environ["SITES_DIR"]):
+        return _pull_locked(site, alias, path, dry_run)
+
+
+def _pull_locked(site: str, alias: str, path: str, dry_run: bool) -> None:
     path = validate(alias, path, site)
     root_path = Path(os.environ["SITES_DIR"]).absolute()
     if root_path.is_symlink() or not root_path.is_dir():
@@ -268,6 +277,9 @@ def main() -> int:
     try:
         pull(args.site, args.ssh, args.path, args.dry_run)
         return 0
+    except OperationError as error:
+        print("[error] " + error.code + ": " + str(error), file=sys.stderr)
+        return error.exit_code
     except (OSError, ValueError, RuntimeError) as error:
         print("[error] SSH pull failed: " + str(error), file=sys.stderr)
         return 1

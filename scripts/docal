@@ -21,7 +21,7 @@ DOCAL_CONFIG="${DOCAL_HOME}/config"
 # shellcheck source=lib-config.sh
 source "${SCRIPTS_DIR}/lib-config.sh"
 
-SITES_DIR="$(resolve_sites_dir)"
+SITES_DIR="$(resolve_sites_dir --read-only)"
 export SITES_DIR
 PROXY_DIR="${DOCAL_HOME}/proxy"
 export PROXY_DIR
@@ -316,12 +316,10 @@ cmd_delete() {
   [[ "${confirm}" != "${site}" ]] && { info "Cancelled."; exit 0; }
 
   echo ""
-  if [[ -e "${site_dir}/.docal-safe-runtime" || -L "${site_dir}/.docal-safe-runtime" ]]; then
-    python3 "${SCRIPTS_DIR}/safe-start.py" stop --site-dir "${site_dir}"
+  info "Verifying and removing site containers and volumes..."
+  if ! python3 "${SCRIPTS_DIR}/delete_resources.py" --site-dir "${site_dir}" --docal-home "${DOCAL_HOME}"; then
+    err "Docker resource removal could not be verified. Site files, identity marker and TLS certificates were preserved. Some Docker resources may already have been removed; inspect the reported resources before retrying delete."
   fi
-  info "Removing containers and volumes..."
-  cd "${site_dir}"
-  docker compose down -v || true
 
   info "Removing TLS certificates..."
   local domain
@@ -1035,14 +1033,17 @@ cmd_config() {
   local sub="${1:-}"
   case "${sub}" in
     ""|list|show)
-      ensure_docal_home
       config_all
       ;;
     get)
       local key="${2:-}"
       [[ -z "${key}" ]] && err "Usage: docal config get <key>"
       config_known_key "${key}" || err "Unknown config key: ${key}\n\nKnown keys: ${DOCAL_CONFIG_KEYS[*]}"
-      config_get "${key}"
+      if [[ "${key}" == "sites_dir" && -z "$(config_get sites_dir)" && -z "${DOCAL_SITES_DIR:-}" ]]; then
+        echo "${SITES_DIR}"
+      else
+        config_get "${key}"
+      fi
       ;;
     set)
       local key="${2:-}" value="${3:-}"
@@ -1225,13 +1226,34 @@ cmd_help() {
 }
 
 # ── dispatch ──────────────────────────────────────────────────────────────────
+# Resolve the scope without writing config, then acquire BEFORE Docker preflight,
+# destination validation, confirmation or reservation. Re-exec joins the same FD.
+DOCAL_MUTATING=0
+case "${1:-help}" in
+  create|new|start|stop|restart|rebuild|fix-rewrites|rewrites|delete|remove|rm|exec|shell|wp|cli|replace-url|ru|export-db|edb|import-db|idb|import|import-wpress|iw|clean-certs|cc|update|uninstall|install)
+    DOCAL_MUTATING=1 ;;
+  pull)
+    DOCAL_MUTATING=1
+    for arg in "$@"; do [[ "${arg}" != --dry-run ]] || DOCAL_MUTATING=0; done ;;
+  proxy) [[ "${2:-start}" == status ]] || DOCAL_MUTATING=1 ;;
+  mail) case "${2:-status}" in start|stop|enable|disable) DOCAL_MUTATING=1 ;; esac ;;
+  config) [[ "${2:-}" != set ]] || DOCAL_MUTATING=1 ;;
+esac
+if [[ "${DOCAL_MUTATING}" == 1 ]]; then
+  # shellcheck source=lib-operation.sh
+  source "${SCRIPTS_DIR}/lib-operation.sh"
+  docal_operation_enter "${SITES_DIR}" bash "${DOCAL_BIN}" "$@"
+  resolve_sites_dir >/dev/null
+fi
+
 COMMAND="${1:-help}"
 shift 2>/dev/null || true
 
 case "${COMMAND}" in
-  help|--help|-h|install|clean-certs|cc|config|version|--version|-v|doctor|update|uninstall|pull) : ;;
-  mail) case "${1:-}" in url|enable|disable) : ;; *) ensure_docker "$@" ;; esac ;;
-  *) ensure_docker "$@" ;;
+  help|--help|-h|install|clean-certs|cc|config|version|--version|-v|doctor|update|uninstall|pull|list|ls|info|describe|logs|lint|tunnel) : ;;
+  mail) case "${1:-status}" in start|stop) ensure_docker "$@" ;; esac ;;
+  proxy) [[ "${1:-start}" == status ]] || ensure_docker "$@" ;;
+  *) [[ "${DOCAL_MUTATING}" != 1 ]] || ensure_docker "$@" ;;
 esac
 
 case "${COMMAND}" in
