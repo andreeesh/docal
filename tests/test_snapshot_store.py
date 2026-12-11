@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Temporary-filesystem tests for Docal's snapshot storage foundation."""
 
+import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
-from multiprocessing import Process, Pipe
+from multiprocessing import Event, Process, Pipe, get_context
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -43,12 +45,37 @@ def leave_interrupted_stage(site_dir, store_root, ready_connection):
     os._exit(23)
 
 
-def hold_site_lock(identity, store_root, ready_connection):
+def hold_site_lock(identity, store_root, ready_connection, release):
     store = snapshots.SnapshotStore(store_root)
     with store.lock(identity, timeout=2):
         ready_connection.send_bytes(b"locked")
-        import time
-        time.sleep(0.35)
+        if not release.wait(10):
+            raise RuntimeError("parent did not release the lock holder")
+
+
+def create_identity_together(site_dir, barrier, result):
+    rename = snapshots._rename_new
+
+    def wait_then_rename(*args):
+        barrier.wait(timeout=10)
+        rename(*args)
+
+    with patch.object(snapshots, "_rename_new", wait_then_rename):
+        result.send(snapshots.load_or_create_site_identity(site_dir).site_id)
+
+
+def interrupt_publication(site_dir, store_root, snapshot_id, after_rename):
+    store = snapshots.SnapshotStore(store_root)
+    identity = snapshots.load_or_create_site_identity(site_dir, create=False)
+    rename = snapshots._rename_new
+
+    def interrupt(*args):
+        if after_rename:
+            rename(*args)
+        os._exit(23)
+
+    with patch.object(snapshots, "_rename_new", interrupt):
+        make_snapshot(store, identity, snapshot_id=snapshot_id)
 
 
 class SnapshotStoreTests(unittest.TestCase):
@@ -364,8 +391,9 @@ class SnapshotStoreTests(unittest.TestCase):
 
     def test_lock_serializes_concurrent_processes(self):
         parent, child = Pipe(duplex=False)
+        release = Event()
         process = Process(target=hold_site_lock,
-                          args=(self.identity, self.store_root, child))
+                          args=(self.identity, self.store_root, child, release))
         process.start()
         child.close()
         self.assertTrue(parent.poll(5), "lock holder did not acquire the site lock")
@@ -379,6 +407,7 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assert_snapshot_error(
             "LOCK_TIMEOUT", lambda: self._acquire_immediately(self.store, self.identity),
         )
+        release.set()
         process.join(timeout=5)
         self.assertEqual(process.exitcode, 0)
         with self.store.lock(self.identity, timeout=0.2):
@@ -444,6 +473,47 @@ class SnapshotStoreTests(unittest.TestCase):
             "UNSAFE_PATH", self.store.verify_snapshot, self.identity, manifest["snapshot_id"],
         )
 
+    def test_concurrent_first_use_adopts_one_complete_identity(self):
+        (self.site_dir / snapshots.IDENTITY_FILENAME).unlink()
+        ctx = get_context("spawn")
+        barrier = ctx.Barrier(2)
+        workers = []
+        for _ in range(2):
+            read, write = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=create_identity_together, args=(self.site_dir, barrier, write))
+            proc.start()
+            write.close()
+            workers.append((proc, read))
+        identity_ids = []
+        for proc, read in workers:
+            proc.join(timeout=15)
+            self.assertEqual(proc.exitcode, 0)
+            with read:
+                identity_ids.append(read.recv())
+        marker = snapshots.load_or_create_site_identity(self.site_dir, create=False)
+        self.assertEqual(identity_ids, [marker.site_id] * 2)
+        self.assertEqual(os.listdir(self.site_dir), [snapshots.IDENTITY_FILENAME])
+
+    def test_failed_identity_file_sync_is_retryable(self):
+        marker = self.site_dir / snapshots.IDENTITY_FILENAME
+        marker.unlink()
+        with patch.object(os, "fsync", side_effect=OSError(errno.ENOSPC, "fixture")):
+            self.assert_snapshot_error("IO_ERROR", snapshots.load_or_create_site_identity, self.site_dir)
+        self.assertFalse(marker.exists())
+        self.assertTrue(snapshots.load_or_create_site_identity(self.site_dir).site_id)
+
+    def test_moved_site_and_reused_path_do_not_adopt_retained_snapshot(self):
+        original = make_snapshot(self.store, self.identity)
+        moved = self.site_dir.with_name("renamed")
+        self.site_dir.rename(moved)
+        self.assert_snapshot_error("SITE_IDENTITY_MISMATCH", snapshots.load_or_create_site_identity, moved)
+        self.site_dir.mkdir()
+        replacement = snapshots.load_or_create_site_identity(self.site_dir)
+        self.assertNotEqual(replacement.site_id, self.identity.site_id)
+        self.assertEqual(self.store.list_snapshot_ids(replacement), [])
+        self.assert_snapshot_error("SITE_IDENTITY_MISMATCH", self.store.list_snapshot_ids, self.identity)
+        self.assertTrue((self.store_root / self.identity.site_id / original["snapshot_id"]).is_dir())
+
     def test_store_rejects_site_collection_and_docal_resources_in_both_directions(self):
         home = self.root / "install" / "docal"
         additional_sites = self.root / "additional-sites"
@@ -459,6 +529,146 @@ class SnapshotStoreTests(unittest.TestCase):
                     self.assert_snapshot_error("UNSAFE_STORE_PATH", self._acquire_immediately, store, self.identity)
         self.assertFalse(home.parent.exists())
         self.assertFalse(self.site_dir.with_name("beta").exists())
+
+    def test_store_rejects_symlink_ancestor_and_parent_reference(self):
+        linked = self.root / "linked"
+        linked.symlink_to(self.site_dir.parent, target_is_directory=True)
+        store = snapshots.SnapshotStore(linked / "nested")
+        self.assert_snapshot_error("UNSAFE_STORE_PATH", self._acquire_immediately, store, self.identity)
+        self.assertFalse((self.site_dir.parent / "nested").exists())
+        self.assert_snapshot_error("UNSAFE_STORE_PATH", snapshots.SnapshotStore, self.root / ".." / "store")
+
+    def test_lock_requires_a_private_single_link_regular_file(self):
+        with self.store.lock(self.identity):
+            pass
+        lock = self.store_root / self.identity.site_id / snapshots.LOCK_FILENAME
+        lock.chmod(0o644)
+        self.assert_snapshot_error("UNSAFE_PERMISSIONS", self._acquire_immediately, self.store, self.identity)
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o644)
+        lock.chmod(0o600)
+        os.link(lock, self.root / "second-name")
+        self.assert_snapshot_error("UNSAFE_PATH", self._acquire_immediately, self.store, self.identity)
+        lock.unlink()
+        os.mkfifo(lock, 0o600)
+        self.assert_snapshot_error("UNSAFE_PATH", self._acquire_immediately, self.store, self.identity)
+
+    def test_corruption_of_equal_length_before_publish_is_rejected(self):
+        with self.store.writer(self.identity) as writer:
+            writer.write_payload("database.sql.gz", b"abc")
+            (writer.staging_dir / "database.sql.gz").write_bytes(b"xyz")
+            self.assert_snapshot_error("CHECKSUM_MISMATCH", writer.publish)
+        self.assertEqual(self.store.list_snapshot_ids(self.identity), [])
+
+    def test_identity_change_while_staging_aborts_publication(self):
+        with self.store.writer(self.identity) as writer:
+            writer.write_payload("database.sql.gz", b"fixture")
+            (self.site_dir / snapshots.IDENTITY_FILENAME).unlink()
+            self.assert_snapshot_error("IDENTITY_MISSING", writer.publish)
+            self.assertFalse(writer.final_dir.exists())
+
+    def test_late_snapshot_collision_preserves_destination_inode(self):
+        with self.store.writer(self.identity) as writer:
+            writer.write_payload("database.sql.gz", b"fixture")
+            writer.final_dir.mkdir(mode=0o700)
+            before = writer.final_dir.stat()
+            self.assert_snapshot_error("SNAPSHOT_EXISTS", writer.publish)
+            self.assertTrue(os.path.samestat(before, writer.final_dir.stat()))
+            self.assertEqual(list(writer.final_dir.iterdir()), [])
+
+    def test_payload_enospc_can_retry_without_publishing_partial_bytes(self):
+        with self.store.writer(self.identity, kind="full") as writer:
+            with patch.object(os, "fsync", side_effect=OSError(errno.ENOSPC, "fixture")):
+                self.assert_snapshot_error("WRITE_FAILED", writer.write_payload, "database.sql.gz", b"partial")
+            writer.write_payload("database.sql.gz", io.BytesIO(b"complete"))
+            writer.write_payload("wordpress.tar.gz", b"files")
+            manifest = writer.publish()
+        self.assertEqual(self.store.verify_snapshot(self.identity, writer.snapshot_id), manifest)
+        self.assert_snapshot_error("INVALID_STATE", writer.write_payload, "database.sql.gz", b"late")
+
+    def test_rename_io_error_keeps_snapshot_hidden_and_releases_lock(self):
+        with self.store.writer(self.identity) as writer:
+            writer.write_payload("database.sql.gz", b"fixture")
+            with patch.object(snapshots, "_rename_new", side_effect=OSError(errno.EIO, "fixture")):
+                self.assert_snapshot_error("PUBLISH_FAILED", writer.publish)
+        self.assertEqual(self.store.list_snapshot_ids(self.identity), [])
+        self.assertFalse(writer.staging_dir.exists())
+        self._acquire_immediately(self.store, self.identity)
+
+    def test_failed_stage_directory_sync_aborts_before_rename(self):
+        with self.store.writer(self.identity) as writer:
+            writer.write_payload("database.sql.gz", b"fixture")
+            sync = os.fsync
+
+            def fail_directory_sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "fixture")
+                sync(fd)
+
+            with patch.object(os, "fsync", fail_directory_sync):
+                self.assert_snapshot_error("IO_ERROR", writer.publish)
+        self.assertFalse(writer.final_dir.exists())
+        self.assertFalse(writer.staging_dir.exists())
+
+    def test_failed_final_directory_sync_retains_verifiable_snapshot(self):
+        with self.store.writer(self.identity) as writer:
+            writer.write_payload("database.sql.gz", b"fixture")
+            sync = os.fsync
+            parent = writer.final_dir.parent.stat()
+
+            def fail_parent_sync(fd):
+                if os.path.samestat(parent, os.fstat(fd)):
+                    raise OSError(errno.EIO, "fixture")
+                sync(fd)
+
+            with patch.object(os, "fsync", fail_parent_sync):
+                self.assert_snapshot_error("DURABILITY_UNCERTAIN", writer.publish)
+        self.assertEqual(self.store.list_snapshot_ids(self.identity), [writer.snapshot_id])
+        self.store.verify_snapshot(self.identity, writer.snapshot_id)
+
+    def test_process_exit_on_either_side_of_rename(self):
+        for after_rename in (False, True):
+            with self.subTest(after_rename=after_rename):
+                snapshot_id = snapshots.generate_snapshot_id()
+                proc = get_context("spawn").Process(target=interrupt_publication,
+                    args=(self.site_dir, self.store_root, snapshot_id, after_rename))
+                proc.start()
+                proc.join(timeout=10)
+                self.assertEqual(proc.exitcode, 23)
+                ids = self.store.list_snapshot_ids(self.identity)
+                self.assertEqual(snapshot_id in ids, after_rename)
+                if after_rename:
+                    self.store.verify_snapshot(self.identity, snapshot_id)
+                self._acquire_immediately(self.store, self.identity)
+
+    def test_stage_operations_remain_bound_to_open_directory(self):
+        with self.store.writer(self.identity) as writer:
+            moved = writer.staging_dir.with_name(".displaced")
+            writer.staging_dir.rename(moved)
+            writer.staging_dir.mkdir(mode=0o700)
+            writer.write_payload("database.sql.gz", b"fixture")
+            self.assert_snapshot_error("UNSAFE_PATH", writer.publish)
+        self.assertEqual(list(writer.staging_dir.iterdir()), [])
+        self.assertEqual((moved / "database.sql.gz").read_bytes(), b"fixture")
+        self.assertEqual(self.store.list_snapshot_ids(self.identity), [])
+
+    def test_first_publish_syncs_new_tree_then_files_stage_and_parent(self):
+        sync = os.fsync
+        synced = []
+
+        def record_sync(fd):
+            sync(fd)
+            synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+
+        with patch.object(os, "fsync", record_sync):
+            with self.store.writer(self.identity) as writer:
+                writer.write_payload("database.sql.gz", b"fixture")
+                writer.publish()
+        stage = writer.staging_dir
+        expected = [self.store_root.parent, self.store_root, stage / "database.sql.gz",
+                    stage / snapshots.MANIFEST_FILENAME, stage / snapshots.MANIFEST_CHECKSUM_FILENAME,
+                    stage, writer.final_dir.parent]
+        positions = [synced.index(path) for path in expected]
+        self.assertEqual(positions, sorted(positions))
 
     def test_manifest_rejects_unencodable_json_with_stable_error(self):
         manifest = make_snapshot(self.store, self.identity)
