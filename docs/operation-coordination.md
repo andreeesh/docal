@@ -116,6 +116,7 @@ Aliases follow the same policy as their primary command.
 | `tunnel` mutations | **Not integrated**; background cloudflared/PID lifecycle needs separate coordination |
 | Direct auxiliary scripts (`start-proxy.sh`, `mailpit-site.py`, permission/rewrite helpers, shell import libraries), `install.sh` | **Not independently integrated**; calls from protected foreground commands inherit their parent's lock |
 | External Compose/Docker, older Docal versions, manually sourced libraries, WordPress/DB clients | **Not coordinated** |
+| Internal `validate_database_source()` | Read-only observation under the same operation lock, before site/Engine resolution; no SnapshotStore lock |
 
 Read-only scope resolution no longer persists default/legacy configuration;
 the first coordinated mutation performs that initialization. `config get
@@ -181,9 +182,11 @@ the 67 snapshot tests continue to cover SnapshotStore and orphan inventory.
 
 Before enabling a real MySQL snapshot producer:
 
-1. **P0** — Validate current site identity and exact container/volume ownership
-   under coordination. Slugs, paths, copied markers and checksums do not prove
-   ownership. Resolve collisions across roots/users sharing a Docker daemon.
+1. **P0** — Establish trusted site/Engine selection and continuity. The internal
+   [source validator](database-ownership.md) now checks current identity and exact
+   container/volume association under coordination, including visible cross-root
+   collisions. It does not authenticate historical provenance or enroll identities.
+   Slugs, paths, copied markers and checksums alone do not prove ownership.
 2. **P1** — Complete or explicitly gate remaining mutating entry points, shared
    proxy/config lifecycle and legacy clients. A cooperative lock cannot prevent
    an external Compose command, SQL client or WordPress writer.

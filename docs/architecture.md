@@ -15,6 +15,8 @@
 │   │   ├── pull-wordpress-ssh.py   # read-only-designed SSH acquisition
 │   │   ├── safe-start.py          # disposable file + MySQL preview
 │   │   ├── snapshot_store.py      # private snapshot storage primitives
+│   │   ├── db_ownership.py        # read-only MySQL source ownership validation
+│   │   ├── docker_readonly.py     # bounded Docker metadata queries
 │   │   ├── start-proxy.sh
 │   │   ├── ensure-wp-rewrites.sh
 │   │   ├── fix-wp-permissions.sh
@@ -73,6 +75,14 @@ volume removal before site-file deletion. A private deletion receipt preserves
 volume provenance across partial failures; it does not authorize snapshot
 recovery. See [site-deletion.md](site-deletion.md) for the exact postconditions,
 Safe Start prerequisite and conservative retry behavior.
+
+`scripts/db_ownership.py` independently validates the current MySQL source under
+the operation lock, using an existing identity, explicit expected Engine,
+effective Compose configuration and complete volume-consumer scans. It never
+starts services or creates identities. Ownership and Docker readiness are separate
+results; neither proves historical data provenance or dump consistency. See
+[database-ownership.md](database-ownership.md) for the internal API, supported
+configuration, trust boundaries and prerequisites for a future producer.
 
 ## Snapshot storage foundation
 
